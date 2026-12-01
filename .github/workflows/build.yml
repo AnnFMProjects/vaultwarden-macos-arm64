@@ -1,0 +1,77 @@
+name: Build Vaultwarden for macOS (Apple silicon)
+
+# Builds the Vaultwarden version written in VERSION on a GitHub macOS arm64
+# runner, starts it once as a smoke test, and publishes the binary with its
+# SHA-256 checksum as a GitHub release named v<version>.
+# No vault data, settings or secrets are involved: this is only the open-source
+# server program, built from the upstream tag.
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION, .github/workflows/build.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned version
+        id: v
+        run: |
+          V="$(tr -d '[:space:]' < VERSION)"
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must look like 1.37.5"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch upstream source at that tag
+        run: |
+          git clone --depth 1 --branch "${{ steps.v.outputs.version }}" \
+            https://github.com/dani-garcia/vaultwarden.git upstream
+
+      - name: Install the Rust version upstream pins
+        working-directory: upstream
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      - name: Build (release, SQLite)
+        working-directory: upstream
+        run: cargo build --release --locked --features sqlite
+
+      - name: Smoke test
+        run: |
+          mkdir -p smoke
+          DATA_FOLDER="$PWD/smoke" ROCKET_PORT=8099 ROCKET_ADDRESS=127.0.0.1 \
+            WEB_VAULT_ENABLED=false upstream/target/release/vaultwarden > smoke.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:8099/alive && break
+            sleep 1
+          done
+          curl -fs http://127.0.0.1:8099/alive
+          curl -fs http://127.0.0.1:8099/api/config | grep -q '"object":"config"'
+          kill %1 || true
+
+      - name: Package with checksum
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          mkdir dist
+          cp upstream/target/release/vaultwarden "dist/vaultwarden-$V-macos-arm64"
+          cd dist
+          shasum -a 256 "vaultwarden-$V-macos-arm64" > "vaultwarden-$V-macos-arm64.sha256"
+          cat "vaultwarden-$V-macos-arm64.sha256"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          gh release view "v$V" >/dev/null 2>&1 && gh release delete "v$V" --yes --cleanup-tag
+          gh release create "v$V" dist/* \
+            --title "Vaultwarden $V for macOS (Apple silicon)" \
+            --notes "Built from dani-garcia/vaultwarden tag $V on a GitHub macOS arm64 runner. Smoke-tested (/alive and /api/config). Check the .sha256 before installing."
