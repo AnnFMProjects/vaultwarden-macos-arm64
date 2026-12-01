@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Read pinned version
         id: v
@@ -42,10 +42,12 @@ jobs:
 
       - name: Build (release, SQLite)
         working-directory: upstream
-        run: cargo build --release --locked --features sqlite
+        run: cargo build --release --locked --features sqlite,vendored_openssl
 
       - name: Smoke test
         run: |
+          # Must not depend on Homebrew libraries (the target Mac may not have them)
+          if otool -L upstream/target/release/vaultwarden | grep -q /opt/homebrew; then otool -L upstream/target/release/vaultwarden; echo 'Links to Homebrew: not portable'; exit 1; fi
           mkdir -p smoke
           DATA_FOLDER="$PWD/smoke" ROCKET_PORT=8099 ROCKET_ADDRESS=127.0.0.1 \
             WEB_VAULT_ENABLED=false upstream/target/release/vaultwarden > smoke.log 2>&1 &
